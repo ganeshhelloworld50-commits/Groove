@@ -382,10 +382,21 @@ jobs:
             --self-contained true `
             --output $launcherPublish `
             -p:PublishTrimmed=false `
-            -p:PublishSingleFile=false `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
             -p:PublishReadyToRun=false
           if ($LASTEXITCODE -ne 0) { throw 'Groove launcher publish failed.' }
-          Copy-Item (Join-Path $launcherPublish 'GrooveLauncher.exe') -Destination (Join-Path $publish 'GrooveLauncher.exe') -Force
+
+          # The launcher is deliberately a self-contained single-file executable.
+          # Do not copy only an apphost from a folder publish: that produces
+          # 0x80008096 (FrameworkMissingFailure) on machines without the matching
+          # .NET runtime.
+          $launcherExe = Join-Path $launcherPublish 'GrooveLauncher.exe'
+          if (-not (Test-Path -LiteralPath $launcherExe -PathType Leaf)) {
+            throw "GrooveLauncher.exe was not produced: $launcherExe"
+          }
+          Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $publish 'GrooveLauncher.exe') -Force
 
 
           # For the installed WinUI 3 build, keep the Windows App SDK native runtime
@@ -479,6 +490,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $publish = Join-Path $env:PROJECT_DIR 'publish'
           $launcher = Join-Path $publish 'GrooveLauncher.exe'
+          $launcherLog = Join-Path $publish 'launcher-smoke-test.txt'
+          if (Test-Path $launcherLog) { Remove-Item $launcherLog -Force }
           $p = Start-Process -FilePath $launcher -WorkingDirectory $publish -PassThru
           if (-not $p.WaitForExit(45000)) {
             Get-Process Groove -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -487,7 +500,7 @@ jobs:
           }
           if ($p.ExitCode -ne 0) {
             Get-Process Groove -ErrorAction SilentlyContinue | Stop-Process -Force
-            throw "Published Groove startup failed with launcher exit code 0x$('{0:X8}' -f $p.ExitCode)."
+            throw "Published Groove startup failed with launcher exit code 0x$('{0:X8}' -f $p.ExitCode). This is 0x80008096 FrameworkMissingFailure if the code is 0x80008096; the launcher is now self-contained to prevent that failure."
           }
           Get-Process Groove -ErrorAction SilentlyContinue | Stop-Process -Force
           Write-Host 'Published Groove startup smoke test: PASS'
