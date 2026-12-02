@@ -1,3 +1,4 @@
+
 name: Build Groove (native app)
 
 on:
@@ -58,12 +59,18 @@ jobs:
             }
           }
           else {
-            $zips = @(Get-ChildItem -LiteralPath $repo -File -Filter '*.zip' |
-              Sort-Object LastWriteTime -Descending)
-            if ($zips.Count -eq 0) {
-              throw 'No ZIP files found in repository root.'
+            $preferred = Join-Path $repo 'Groove-1.0.39-Source-Fixed.zip'
+            if (Test-Path -LiteralPath $preferred -PathType Leaf) {
+              $zipPath = $preferred
             }
-            $zipPath = $zips[0].FullName
+            else {
+              $zips = @(Get-ChildItem -LiteralPath $repo -File -Filter '*.zip' |
+                Sort-Object Name -Descending)
+              if ($zips.Count -eq 0) {
+                throw 'No ZIP files found in repository root.'
+              }
+              $zipPath = $zips[0].FullName
+            }
           }
 
           Write-Host "Selected source: $zipPath"
@@ -313,6 +320,23 @@ jobs:
             throw "project.assets.json was not generated: $assets"
           }
 
+      - name: Build preflight
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location $env:PROJECT_DIR
+
+          dotnet build Groove.csproj `
+            --configuration Release `
+            --no-restore `
+            -p:Platform=x64 `
+            -p:WindowsPackageType=None `
+            -p:WindowsAppSDKSelfContained=true `
+            -p:PublishReadyToRun=false
+
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Groove C# / XAML build preflight failed.'
+          }
+
       - name: Publish offline self-contained app
         run: |
           $ErrorActionPreference = 'Stop'
@@ -346,6 +370,7 @@ jobs:
             throw 'Groove.exe was not generated.'
           }
 
+          # Explicitly stage all native runtime DLLs beside the published app.
           $nativeSource = Join-Path $env:PROJECT_DIR 'NativeRuntime'
           $mpvSource = Join-Path $nativeSource 'libmpv-2.dll'
 
@@ -365,7 +390,7 @@ jobs:
             -Destination $nativeDestination -Force
 
           if (-not (Test-Path -LiteralPath (Join-Path $nativeDestination 'libmpv-2.dll'))) {
-            throw 'libmpv staging failed.'
+            throw 'libmpv-2.dll staging failed.'
           }
 
           Write-Host 'Native libmpv runtime successfully staged.'
