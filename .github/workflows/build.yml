@@ -1,104 +1,160 @@
 name: Build Groove Offline Setup
 
 on:
-  push:
-    paths:
-      - "*.zip"
-      - ".github/workflows/build.yml"
-
   workflow_dispatch:
+    inputs:
+      zip_path:
+        description: "Optional ZIP path/name. Leave blank to use the newest ZIP in the repository."
+        required: false
+        type: string
+  push:
+    paths-ignore:
+      - "**/*.md"
+      - "**/*.txt"
+      - "Screenshots/**"
 
 permissions:
   contents: read
 
+concurrency:
+  group: groove-build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 30
-
+    timeout-minutes: 45
     defaults:
       run:
         shell: pwsh
 
     steps:
-
-      # 1. Get the repository
       - name: Checkout
         uses: actions/checkout@v4
 
-      # 2. Install .NET
       - name: Setup .NET 8
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
 
-      # 3. Find and extract the latest Groove source ZIP
-      - name: Extract Groove source
+      - name: Find and extract any source ZIP
+        id: source
+        env:
+          ZIP_PATH_INPUT: ${{ inputs.zip_path }}
         run: |
           $ErrorActionPreference = "Stop"
+          $repo = (Get-Location).Path
+          $src = Join-Path $repo "source-unpacked"
 
-          $zip = Get-ChildItem `
-            -Path $env:GITHUB_WORKSPACE `
-            -Filter "Groove-*-Source-Fixed.zip" `
-            -File |
-            Sort-Object LastWriteTime -Descending |
-            Select-Object -First 1
+          if (Test-Path $src) {
+            Remove-Item $src -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $src -Force | Out-Null
 
-          if (-not $zip) {
-            throw "No Groove source ZIP found."
+          if (-not [string]::IsNullOrWhiteSpace($env:ZIP_PATH_INPUT)) {
+            $candidate = $env:ZIP_PATH_INPUT
+
+            if (-not [IO.Path]::IsPathRooted($candidate)) {
+              $candidate = Join-Path $repo $candidate
+            }
+
+            if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+              throw "ZIP not found: $($env:ZIP_PATH_INPUT)"
+            }
+
+            if ([IO.Path]::GetExtension($candidate) -ine ".zip") {
+              throw "Selected file is not a ZIP: $candidate"
+            }
+
+            $zip = Get-Item -LiteralPath $candidate
+          }
+          else {
+            $zips = @(Get-ChildItem -LiteralPath $repo -File |
+              Where-Object { $_.Extension -ieq ".zip" } |
+              Sort-Object LastWriteTimeUtc -Descending)
+
+            if ($zips.Count -eq 0) {
+              throw "No ZIP file found in repository root."
+            }
+
+            # No filename is required. Any .zip name is accepted.
+            $zip = $zips[0]
           }
 
-          Write-Host "Using: $($zip.Name)"
-
-          $source = Join-Path $env:GITHUB_WORKSPACE "source"
-
-          if (Test-Path $source) {
-            Remove-Item $source -Recurse -Force
-          }
+          Write-Host "Using source ZIP: $($zip.FullName)"
 
           Expand-Archive `
-            -Path $zip.FullName `
-            -DestinationPath $source `
+            -LiteralPath $zip.FullName `
+            -DestinationPath $src `
             -Force
 
-          $project = Get-ChildItem `
-            -Path $source `
+          $projects = @(Get-ChildItem `
+            $src `
             -Filter "Groove.csproj" `
             -File `
             -Recurse |
-            Select-Object -First 1
+            Where-Object {
+              $_.FullName -notmatch "[\\](bin|obj|publish)[\\]"
+            })
 
-          if (-not $project) {
-            throw "Groove.csproj was not found."
+          if ($projects.Count -ne 1) {
+            throw "Expected exactly one Groove.csproj; found $($projects.Count)."
           }
 
-          $projectDir = $project.Directory.FullName
+          $projectDir = $projects[0].Directory.FullName
 
           if (-not (Test-Path (Join-Path $projectDir "Groove.iss"))) {
             throw "Groove.iss was not found beside Groove.csproj."
           }
 
-          "PROJECT_DIR=$projectDir" >> $env:GITHUB_ENV
+          "PROJECT_DIR=$projectDir" |
+            Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
-          Write-Host "Project: $projectDir"
+          "project_dir=$projectDir" |
+            Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      # 4. Download libmpv
-      - name: Add libmpv
+      - name: Install libmpv dependency tools
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-binutils
+            mingw-w64-ucrt-x86_64-gcc-libs
+            mingw-w64-ucrt-x86_64-vulkan-loader
+
+      - name: Download and stage libmpv
+        env:
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
         run: |
           $ErrorActionPreference = "Stop"
 
           $url = "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261111/mpv-dev-x86_64-20261111-git-bcde6b93cc.7z"
 
-          $archive = Join-Path $env:RUNNER_TEMP "mpv.7z"
-          $extract = Join-Path $env:RUNNER_TEMP "mpv"
+          $archive = Join-Path `
+            $env:RUNNER_TEMP `
+            "mpv-dev.7z"
 
           Invoke-WebRequest `
             -Uri $url `
             -OutFile $archive
 
-          if (Test-Path $extract) {
-            Remove-Item $extract -Recurse -Force
+          $expected = "273C079B11EA5575822F972756F4C9A71149A5C10130353ABEB8586738938452"
+
+          $actual = (
+            Get-FileHash `
+              $archive `
+              -Algorithm SHA256
+          ).Hash
+
+          if ($actual -ne $expected) {
+            throw "libmpv checksum mismatch: $actual"
           }
+
+          $extract = Join-Path `
+            $env:RUNNER_TEMP `
+            "mpv-dev"
 
           New-Item `
             -ItemType Directory `
@@ -106,14 +162,14 @@ jobs:
             -Force |
             Out-Null
 
-          7z x $archive "-o$extract" -y
+          & 7z x $archive "-o$extract" -y | Out-Null
 
           if ($LASTEXITCODE -ne 0) {
-            throw "libmpv extraction failed."
+            throw "libmpv archive extraction failed."
           }
 
           $mpv = Get-ChildItem `
-            -Path $extract `
+            $extract `
             -Filter "libmpv-2.dll" `
             -File `
             -Recurse |
@@ -123,10 +179,159 @@ jobs:
             throw "libmpv-2.dll was not found."
           }
 
-          $native = Join-Path $env:PROJECT_DIR "NativeRuntime"
+          if ([string]::IsNullOrWhiteSpace($env:MSYS2_LOCATION)) {
+            throw "MSYS2 location was not provided by the setup action."
+          }
+
+          $objdump = Join-Path `
+            $env:MSYS2_LOCATION `
+            "ucrt64\bin\objdump.exe"
+
+          if (-not (Test-Path -LiteralPath $objdump)) {
+            throw "objdump.exe is unavailable: $objdump"
+          }
+
+          $mingw = Split-Path $objdump -Parent
+
+          $searchDirs = @(
+            $mpv.Directory.FullName,
+            $extract,
+            $mingw
+          ) | Select-Object -Unique
+
+          $systemDlls = @(
+            "kernel32.dll",
+            "kernelbase.dll",
+            "user32.dll",
+            "gdi32.dll",
+            "gdi32full.dll",
+            "advapi32.dll",
+            "shell32.dll",
+            "ole32.dll",
+            "oleaut32.dll",
+            "uuid.dll",
+            "comdlg32.dll",
+            "winmm.dll",
+            "version.dll",
+            "setupapi.dll",
+            "shlwapi.dll",
+            "bcrypt.dll",
+            "crypt32.dll",
+            "ws2_32.dll",
+            "iphlpapi.dll",
+            "dnsapi.dll",
+            "secur32.dll",
+            "ntdll.dll",
+            "rpcrt4.dll",
+            "imm32.dll",
+            "combase.dll",
+            "cfgmgr32.dll",
+            "dwmapi.dll",
+            "uxtheme.dll",
+            "wintrust.dll",
+            "normaliz.dll",
+            "msvcrt.dll",
+            "psapi.dll",
+            "powrprof.dll",
+            "userenv.dll",
+            "wtsapi32.dll",
+            "dbghelp.dll",
+            "avrt.dll",
+            "opengl32.dll",
+            "wldap32.dll",
+            "bcryptprimitives.dll",
+            "d2d1.dll",
+            "avicap32.dll"
+          )
+
+          $queue =
+            [System.Collections.Generic.Queue[
+              System.IO.FileInfo
+            ]]::new()
+
+          $queue.Enqueue($mpv)
+
+          $copied = @{}
+
+          while ($queue.Count -gt 0) {
+
+            $current = $queue.Dequeue()
+
+            $key = $current.Name.ToLowerInvariant()
+
+            if ($copied.ContainsKey($key)) {
+              continue
+            }
+
+            $copied[$key] = $current.FullName
+
+            $imports =
+              & $objdump -p $current.FullName 2>$null |
+              Select-String "^\s*DLL Name:\s*(.+)$"
+
+            foreach ($line in $imports) {
+
+              $depName =
+                $line.Matches[0].Groups[1].Value.Trim()
+
+              $depLower =
+                $depName.ToLowerInvariant()
+
+              if (
+                $depLower.StartsWith("api-ms-win-") -or
+                $depLower.StartsWith("ext-ms-win-") -or
+                $systemDlls -contains $depLower -or
+                $copied.ContainsKey($depLower)
+              ) {
+                continue
+              }
+
+              $found = $null
+
+              foreach ($dir in $searchDirs) {
+
+                $candidate =
+                  Join-Path $dir $depName
+
+                if (Test-Path $candidate -PathType Leaf) {
+                  $found = Get-Item $candidate
+                  break
+                }
+              }
+
+              if (-not $found) {
+                $found =
+                  Get-ChildItem `
+                    $extract `
+                    -Filter $depName `
+                    -File `
+                    -Recurse |
+                  Select-Object -First 1
+              }
+
+              if (-not $found) {
+                $found =
+                  Get-Item `
+                    (Join-Path $mingw $depName) `
+                    -ErrorAction SilentlyContinue
+              }
+
+              if ($found) {
+                $queue.Enqueue($found)
+              }
+            }
+          }
+
+          $native =
+            Join-Path `
+              $env:PROJECT_DIR `
+              "NativeRuntime"
 
           if (Test-Path $native) {
-            Remove-Item $native -Recurse -Force
+            Remove-Item `
+              $native `
+              -Recurse `
+              -Force
           }
 
           New-Item `
@@ -135,45 +340,27 @@ jobs:
             -Force |
             Out-Null
 
-          # Copy the libmpv runtime DLLs.
-          $dlls = Get-ChildItem `
-            -Path $mpv.Directory.FullName `
-            -Filter "*.dll" `
-            -File
-
-          foreach ($dll in $dlls) {
+          foreach ($dll in $copied.Values) {
             Copy-Item `
-              -Path $dll.FullName `
-              -Destination $native `
+              $dll `
+              $native `
               -Force
           }
 
-          # Also copy any runtime DLLs elsewhere in the mpv package
-          # that are not already present.
-          Get-ChildItem `
-            -Path $extract `
-            -Filter "*.dll" `
-            -File `
-            -Recurse |
-            ForEach-Object {
-              $destination = Join-Path $native $_.Name
-
-              if (-not (Test-Path $destination)) {
-                Copy-Item `
-                  -Path $_.FullName `
-                  -Destination $destination `
-                  -Force
-              }
-            }
-
-          if (-not (Test-Path (Join-Path $native "libmpv-2.dll"))) {
-            throw "libmpv-2.dll was not staged."
+          if (-not (
+            Test-Path (
+              Join-Path `
+                $native `
+                "libmpv-2.dll"
+            )
+          )) {
+            throw "libmpv runtime was not staged."
           }
 
-          Write-Host "libmpv staged successfully."
+          Write-Host `
+            "Staged $($copied.Count) native runtime DLLs."
 
-      # 5. Restore
-      - name: Restore
+      - name: Restore and publish Groove
         run: |
           $ErrorActionPreference = "Stop"
 
@@ -185,63 +372,128 @@ jobs:
             -p:WindowsPackageType=None `
             -p:WindowsAppSDKSelfContained=true
 
-      # 6. Build and publish the real application
-      - name: Publish Groove
-        run: |
-          $ErrorActionPreference = "Stop"
+          if ($LASTEXITCODE -ne 0) {
+            throw "NuGet restore failed."
+          }
 
-          Set-Location $env:PROJECT_DIR
-
-          $publish = Join-Path $env:PROJECT_DIR "publish"
+          $publish =
+            Join-Path `
+              $env:PROJECT_DIR `
+              "publish"
 
           if (Test-Path $publish) {
-            Remove-Item $publish -Recurse -Force
+            Remove-Item `
+              $publish `
+              -Recurse `
+              -Force
           }
 
           dotnet publish Groove.csproj `
             --configuration Release `
             --runtime win-x64 `
             --self-contained true `
+            --no-restore `
             --output $publish `
             -p:Platform=x64 `
             -p:WindowsPackageType=None `
             -p:WindowsAppSDKSelfContained=true `
+            -p:PublishReadyToRun=false `
             -p:PublishSingleFile=false `
-            --no-restore
+            -p:IncludeAllContentForSelfExtract=false
 
-          $exe = Join-Path $publish "Groove.exe"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Groove publish failed."
+          }
 
-          if (-not (Test-Path $exe)) {
+          if (-not (
+            Test-Path (
+              Join-Path $publish "Groove.exe"
+            )
+          )) {
             throw "Groove.exe was not produced."
           }
 
-          # Put libmpv beside the published application.
-          $nativeSource = Join-Path $env:PROJECT_DIR "NativeRuntime"
-          $nativeDestination = Join-Path $publish "NativeRuntime"
+          $nativeSource =
+            Join-Path `
+              $env:PROJECT_DIR `
+              "NativeRuntime"
 
-          if (Test-Path $nativeDestination) {
-            Remove-Item $nativeDestination -Recurse -Force
-          }
+          $nativeDest =
+            Join-Path `
+              $publish `
+              "NativeRuntime"
 
           New-Item `
             -ItemType Directory `
-            -Path $nativeDestination `
+            -Path $nativeDest `
             -Force |
             Out-Null
 
           Copy-Item `
-            -Path (Join-Path $nativeSource "*.dll") `
-            -Destination $nativeDestination `
+            (Join-Path $nativeSource "*.dll") `
+            $nativeDest `
             -Force
 
-          if (-not (Test-Path (Join-Path $nativeDestination "libmpv-2.dll"))) {
-            throw "libmpv was not copied to the published application."
+          if (-not (
+            Test-Path (
+              Join-Path `
+                $nativeDest `
+                "libmpv-2.dll"
+            )
+          )) {
+            throw "Published libmpv-2.dll is missing."
           }
 
-          Write-Host "Groove published successfully."
+          $vc =
+            Join-Path `
+              $publish `
+              "vc_redist.x64.exe"
 
-      # 7. Build ONLY the offline installer
-      - name: Build Offline Setup
+          Invoke-WebRequest `
+            "https://aka.ms/vc14/vc_redist.x64.exe" `
+            -OutFile $vc
+
+      - name: Run headless self-test
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $publish =
+            Join-Path `
+              $env:PROJECT_DIR `
+              "publish"
+
+          $exe =
+            Join-Path `
+              $publish `
+              "Groove.exe"
+
+          $p =
+            Start-Process `
+              $exe `
+              -ArgumentList "--self-test" `
+              -WorkingDirectory $publish `
+              -PassThru `
+              -Wait
+
+          if ($p.ExitCode -ne 0) {
+            throw "Groove self-test failed with exit code $($p.ExitCode)."
+          }
+
+          $result =
+            Join-Path `
+              $publish `
+              "selftest.txt"
+
+          if (
+            -not (Test-Path $result) -or
+            -not (
+              (Get-Content $result -Raw) -match "^PASS"
+            )
+          ) {
+            throw "Groove self-test did not return PASS."
+          }
+
+      - name: Build offline Setup EXE
         run: |
           $ErrorActionPreference = "Stop"
 
@@ -253,40 +505,42 @@ jobs:
             throw "Inno Setup installation failed."
           }
 
-          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          $iscc =
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
 
           if (-not (Test-Path $iscc)) {
-            throw "Inno Setup compiler was not found."
+            throw "ISCC.exe was not found."
           }
 
           & $iscc "Groove.iss"
 
           if ($LASTEXITCODE -ne 0) {
-            throw "Groove installer build failed."
+            throw "Groove Setup build failed."
           }
 
-          $setup = Get-ChildItem `
-            -Path (Join-Path $env:PROJECT_DIR "installer-output") `
-            -Filter "*.exe" `
-            -File |
+          $setup =
+            Get-ChildItem `
+              (Join-Path `
+                $env:PROJECT_DIR `
+                "installer-output") `
+              -Filter "*.exe" `
+              -File |
             Select-Object -First 1
 
           if (-not $setup) {
-            throw "Groove Setup.exe was not produced."
+            throw "No Setup EXE was produced."
           }
 
-          Write-Host ""
-          Write-Host "======================================"
-          Write-Host "GROOVE OFFLINE SETUP CREATED"
-          Write-Host "======================================"
-          Write-Host $setup.FullName
-          Write-Host "Size: $([math]::Round($setup.Length / 1MB, 2)) MB"
+          Write-Host `
+            "SETUP EXE: $($setup.FullName)"
 
-      # 8. Upload ONLY the Setup.exe
-      - name: Upload Groove Setup
+          Write-Host `
+            ("SIZE: {0:N2} MB" -f ($setup.Length / 1MB))
+
+      - name: Upload only the offline Setup EXE
         uses: actions/upload-artifact@v4
         with:
-          name: Groove-Offline-Setup
+          name: Groove-Offline-Setup-${{ github.run_number }}
           path: ${{ env.PROJECT_DIR }}/installer-output/*.exe
           if-no-files-found: error
           compression-level: 0
